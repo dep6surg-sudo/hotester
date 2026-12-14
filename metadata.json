@@ -1,0 +1,6 @@
+{
+  "name": "Mansoura Medicine Internship Portal | بوابة التدريب الإلزامي - طب المنصورة",
+  "description": "Bilingual Arabic/English portal for external medical interns applying for mandatory internship training at Mansoura University Hospitals & Faculty of Medicine, with capacity settings, trainee review profiles, and KPIs.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
