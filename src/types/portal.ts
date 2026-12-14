@@ -256,6 +256,7 @@ export interface ApplicationDocumentRecord {
   mimeType: string;
   fileSizeBytes: number;
   dataUrl: string;
+  storageKey?: string;
   isPreviewOnly: boolean;
   createdAt?: string;
 }

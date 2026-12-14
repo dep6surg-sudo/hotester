@@ -240,6 +240,7 @@ CREATE TABLE IF NOT EXISTS application_documents (
   mime_type TEXT NOT NULL,
   file_size_bytes INTEGER NOT NULL,
   data_url TEXT NOT NULL DEFAULT '',
+  storage_key TEXT NOT NULL DEFAULT '',
   is_preview_only BOOLEAN NOT NULL DEFAULT FALSE,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
@@ -248,6 +249,7 @@ CREATE INDEX IF NOT EXISTS idx_applications_applicant_uid ON applications(applic
 CREATE INDEX IF NOT EXISTS idx_applications_status ON applications(status);
 CREATE INDEX IF NOT EXISTS idx_applications_created_at ON applications(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_applications_is_demo ON applications(is_demo);
+ALTER TABLE application_documents ADD COLUMN IF NOT EXISTS storage_key TEXT NOT NULL DEFAULT '';
 CREATE INDEX IF NOT EXISTS idx_application_documents_app_id ON application_documents(application_id);
 CREATE INDEX IF NOT EXISTS idx_users_national_id_lower ON users (LOWER(national_id_or_passport)) WHERE national_id_or_passport <> '';
 CREATE INDEX IF NOT EXISTS idx_applications_national_id_lower ON applications (LOWER(national_id_or_passport)) WHERE is_demo = FALSE AND national_id_or_passport <> '';

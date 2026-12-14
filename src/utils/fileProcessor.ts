@@ -46,7 +46,7 @@ function loadImage(src: string): Promise<HTMLImageElement> {
 
 /**
  * Compresses an image file/dataUrl into a clean JPEG within maxDim and byte budget
- * so it stays crisp for admin document review while fitting well under Firestore's 1MB limit.
+ * so it remains readable while staying within the configured image upload budget.
  */
 export async function compressImageDataUrl(
   rawDataUrl: string,
@@ -68,7 +68,7 @@ export async function compressImageDataUrl(
   canvas.width = width;
   canvas.height = height;
   const ctx = canvas.getContext('2d');
-  if (!ctx) return rawDataUrl.slice(0, maxChars);
+  if (!ctx) throw new Error('IMAGE_CANVAS_UNAVAILABLE');
 
   ctx.fillStyle = '#ffffff';
   ctx.fillRect(0, 0, width, height);
@@ -94,6 +94,7 @@ export async function compressImageDataUrl(
     }
   }
 
+  if (result.length > maxChars) throw new Error('IMAGE_COMPRESSION_LIMIT_EXCEEDED');
   return result;
 }
 
@@ -111,38 +112,35 @@ export async function processUploadedFile(
     };
   }
 
-  if (file.size > VALIDATION_LIMITS.MAX_FILE_SIZE_BYTES) {
-    return {
-      error:
-        lang === 'ar'
-          ? 'حجم الملف يتجاوز الحد الأقصى المسموح به (10 ميجابايت).'
-          : 'File size exceeds the maximum allowed limit (10 MB).',
-    };
+  if (file.size > 20 * 1024 * 1024) {
+    return { error: lang === 'ar' ? 'حجم الملف الأصلي كبير جدًا للمعالجة (20 ميجابايت كحد أقصى).' : 'Original file is too large to process (20 MB maximum).' };
   }
 
   const isPdf =
     file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf');
-  const rawDataUrl = await readAsDataUrl(file);
 
   if (isPdf) {
-    // Store full PDF inline in subcollection if <= ~520KB (base64 <= 700,000 chars);
-    // larger valid PDFs up to 10MB store verified metadata cleanly without exceeding Firestore's 1MB doc cap.
-    const fitsInline = rawDataUrl.length <= 700_000;
+    const maxPdfBytes = 5 * 1024 * 1024;
+    if (file.size > maxPdfBytes) {
+      return { error: lang === 'ar' ? 'حجم ملف PDF يجب ألا يتجاوز 5 ميجابايت.' : 'PDF files must not exceed 5 MB.' };
+    }
+    const rawDataUrl = await readAsDataUrl(file);
     return {
       draft: {
         category,
         fileName: file.name.slice(0, 195),
         mimeType: 'application/pdf',
         fileSizeBytes: file.size,
-        dataUrl: fitsInline ? rawDataUrl : '',
-        isPreviewOnly: !fitsInline,
+        dataUrl: rawDataUrl,
+        isPreviewOnly: false,
       },
     };
   }
 
-  // Image file: compress for crisp review storage + thumbnail for personalPhoto
+  // Compress images in the browser before sending them to the API.
   try {
-    const compressed = await compressImageDataUrl(rawDataUrl, 1100, 620_000, 0.8);
+    const rawDataUrl = await readAsDataUrl(file);
+    const compressed = await compressImageDataUrl(rawDataUrl, 1920, 2_700_000, 0.82);
     let previewThumbnailUrl: string | undefined;
     if (category === 'personalPhoto') {
       previewThumbnailUrl = await compressImageDataUrl(rawDataUrl, 360, 95_000, 0.78);
@@ -152,7 +150,7 @@ export async function processUploadedFile(
         category,
         fileName: file.name.slice(0, 195),
         mimeType: 'image/jpeg',
-        fileSizeBytes: file.size,
+        fileSizeBytes: Math.floor((compressed.length - compressed.indexOf(',') - 1) * 3 / 4),
         dataUrl: compressed,
         previewThumbnailUrl,
         isPreviewOnly: false,
@@ -185,18 +183,13 @@ export async function processCoverPhotoFile(
     };
   }
 
-  if (file.size > VALIDATION_LIMITS.MAX_FILE_SIZE_BYTES) {
-    return {
-      error:
-        lang === 'ar'
-          ? 'حجم الصورة يتجاوز الحد الأقصى المسموح به (10 ميجابايت).'
-          : 'Image size exceeds the maximum allowed limit (10 MB).',
-    };
+  if (file.size > 20 * 1024 * 1024) {
+    return { error: lang === 'ar' ? 'حجم الصورة الأصلي كبير جدًا للمعالجة (20 ميجابايت كحد أقصى).' : 'Original image is too large to process (20 MB maximum).' };
   }
 
   try {
     const rawDataUrl = await readAsDataUrl(file);
-    const compressed = await compressImageDataUrl(rawDataUrl, 1600, 900_000, 0.85);
+    const compressed = await compressImageDataUrl(rawDataUrl, 1920, 2_700_000, 0.82);
     return { dataUrl: compressed };
   } catch {
     return {

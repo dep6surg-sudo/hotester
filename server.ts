@@ -1,5 +1,7 @@
 import 'dotenv/config';
 import express, { type NextFunction, type Request, type Response } from 'express';
+import { S3Client, PutObjectCommand, GetObjectCommand, DeleteObjectCommand } from '@aws-sdk/client-s3';
+import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import fs from 'fs';
 import path from 'path';
 import type { PoolClient } from 'pg';
@@ -156,6 +158,41 @@ function isSafeDataUrl(url: string): boolean {
   return SAFE_DATA_URL_PREFIXES.some((prefix) => lower.startsWith(prefix));
 }
 
+const storageBucket = process.env.NEON_STORAGE_BUCKET || 'assets';
+let storageClient: S3Client | null = null;
+function getStorageClient(): S3Client {
+  if (!process.env.AWS_ENDPOINT_URL_S3 || !process.env.AWS_ACCESS_KEY_ID || !process.env.AWS_SECRET_ACCESS_KEY) {
+    throw new Error('NEON_OBJECT_STORAGE_NOT_CONFIGURED');
+  }
+  if (!storageClient) storageClient = new S3Client({
+    endpoint: process.env.AWS_ENDPOINT_URL_S3,
+    region: process.env.AWS_REGION || 'eu-central-1',
+    forcePathStyle: true,
+    credentials: { accessKeyId: process.env.AWS_ACCESS_KEY_ID, secretAccessKey: process.env.AWS_SECRET_ACCESS_KEY },
+  });
+  return storageClient;
+}
+async function storeDocumentDataUrl(dataUrl: string, appId: string, docId: string, mimeType: string): Promise<string> {
+  const comma = dataUrl.indexOf(',');
+  if (comma < 0 || !isSafeDataUrl(dataUrl)) throw new Error('INVALID_DOCUMENT_DATA');
+  const header = dataUrl.slice(0, comma).toLowerCase();
+  const bytes = Buffer.from(dataUrl.slice(comma + 1), 'base64');
+  const isPdf = mimeType === 'application/pdf';
+  if ((isPdf && !header.startsWith('data:application/pdf;')) || (!isPdf && !header.startsWith('data:image/'))) throw new Error('FILE_MIME_MISMATCH');
+  const maxBytes = isPdf ? 5 * 1024 * 1024 : 2 * 1024 * 1024;
+  if (!bytes.length || bytes.length > maxBytes) throw new Error(isPdf ? 'PDF_FILE_TOO_LARGE' : 'IMAGE_FILE_TOO_LARGE');
+  const key = `applications/${appId}/${docId}`;
+  await getStorageClient().send(new PutObjectCommand({ Bucket: storageBucket, Key: key, Body: bytes, ContentType: mimeType }));
+  return key;
+}
+async function getDocumentAccessUrl(key: string): Promise<string> {
+  return getSignedUrl(getStorageClient(), new GetObjectCommand({ Bucket: storageBucket, Key: key }), { expiresIn: 900 });
+}
+async function deleteStoredDocument(key: string): Promise<void> {
+  if (!key) return;
+  await getStorageClient().send(new DeleteObjectCommand({ Bucket: storageBucket, Key: key }));
+}
+
 function mapApplicationRow(row: Record<string, unknown>): InternshipApplication {
   return {
     id: String(row.id),
@@ -306,10 +343,11 @@ async function recalculateAndSyncOccupied(
   }
 }
 
-async function createApp() {
+async function createApp(options: { serveFrontend?: boolean } = {}) {
+  const serveFrontend = options.serveFrontend ?? true;
   const app = express();
   app.set('trust proxy', 1);
-  app.use(express.json({ limit: '15mb' }));
+  app.use(express.json({ limit: '45mb' }));
 
   // Health & DB Status
   app.get('/api/health', (_req, res) => {
@@ -1328,25 +1366,18 @@ async function createApp() {
           const f = files[i];
           const category = f?.category as DocumentCategory;
           if (!VALID_DOC_CATEGORIES.has(category)) continue;
-          const dataUrl = String(f?.dataUrl || '').slice(0, 750_000);
-          if (!isSafeDataUrl(dataUrl)) continue;
+          const dataUrl = String(f?.dataUrl || '');
+          if (!dataUrl || !isSafeDataUrl(dataUrl)) continue;
           const docId = generateSecureId(`doc_${i}`);
+          const mimeType = String(f?.mimeType || 'application/octet-stream').slice(0, 100);
+          const storageKey = await storeDocumentDataUrl(dataUrl, applicationId, docId, mimeType);
           await client.query(
             `INSERT INTO application_documents (
               id, application_id, applicant_uid, category, file_name,
-              mime_type, file_size_bytes, data_url, is_preview_only
-            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
-            [
-              docId,
-              applicationId,
-              user.uid,
-              category,
-              String(f?.fileName || 'document').slice(0, 200),
-              String(f?.mimeType || 'application/octet-stream').slice(0, 100),
-              Math.max(1, Math.min(Number(f?.fileSizeBytes) || 1, 10_485_760)),
-              dataUrl,
-              Boolean(f?.isPreviewOnly),
-            ],
+              mime_type, file_size_bytes, data_url, storage_key, is_preview_only
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, '', $8, FALSE)`,
+            [docId, applicationId, user.uid, category, String(f?.fileName || 'document').slice(0, 200), mimeType,
+              Math.max(1, Math.min(Number(f?.fileSizeBytes) || 1, 5_242_880)), storageKey],
           );
         }
         return null;
@@ -1642,8 +1673,8 @@ async function createApp() {
           const f = files[i];
           const category = f?.category as DocumentCategory;
           if (!VALID_DOC_CATEGORIES.has(category)) continue;
-          const dataUrl = String(f?.dataUrl || '').slice(0, 750_000);
-          if (!isSafeDataUrl(dataUrl)) continue;
+          const dataUrl = String(f?.dataUrl || '');
+          if (!dataUrl || !isSafeDataUrl(dataUrl)) continue;
 
           if (category === 'noteAttachment') {
             if (!replacedNotes) {
@@ -1662,22 +1693,15 @@ async function createApp() {
           }
 
           const docId = generateSecureId(`doc_rev_${i}`);
+          const mimeType = String(f?.mimeType || 'application/octet-stream').slice(0, 100);
+          const storageKey = await storeDocumentDataUrl(dataUrl, appId, docId, mimeType);
           await client.query(
             `INSERT INTO application_documents (
               id, application_id, applicant_uid, category, file_name,
-              mime_type, file_size_bytes, data_url, is_preview_only
-            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
-            [
-              docId,
-              appId,
-              user.uid,
-              category,
-              String(f?.fileName || 'document').slice(0, 200),
-              String(f?.mimeType || 'application/octet-stream').slice(0, 100),
-              Math.max(1, Math.min(Number(f?.fileSizeBytes) || 1, 10_485_760)),
-              dataUrl,
-              Boolean(f?.isPreviewOnly),
-            ],
+              mime_type, file_size_bytes, data_url, storage_key, is_preview_only
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, '', $8, FALSE)`,
+            [docId, appId, user.uid, category, String(f?.fileName || 'document').slice(0, 200), mimeType,
+              Math.max(1, Math.min(Number(f?.fileSizeBytes) || 1, 5_242_880)), storageKey],
           );
         }
       });
@@ -1763,27 +1787,27 @@ async function createApp() {
         }
 
         const docs = await dbQuery(
-          `SELECT id, application_id, applicant_uid, category, file_name, mime_type, file_size_bytes, data_url, is_preview_only, created_at
+          `SELECT id, application_id, applicant_uid, category, file_name, mime_type, file_size_bytes, data_url, storage_key, is_preview_only, created_at
            FROM application_documents
            WHERE application_id = $1
            ORDER BY created_at ASC`,
           [appId],
         );
 
-        return res.json({
-          documents: docs.rows.map((d) => ({
-            id: String(d.id),
-            applicationId: String(d.application_id),
-            applicantUid: String(d.applicant_uid),
-            category: d.category,
-            fileName: String(d.file_name),
-            mimeType: String(d.mime_type),
-            fileSizeBytes: Number(d.file_size_bytes),
-            dataUrl: String(d.data_url || ''),
-            isPreviewOnly: Boolean(d.is_preview_only),
-            createdAt: d.created_at ? new Date(String(d.created_at)).toISOString() : undefined,
-          })),
-        });
+        const documents = await Promise.all(docs.rows.map(async (d) => ({
+          id: String(d.id),
+          applicationId: String(d.application_id),
+          applicantUid: String(d.applicant_uid),
+          category: d.category,
+          fileName: String(d.file_name),
+          mimeType: String(d.mime_type),
+          fileSizeBytes: Number(d.file_size_bytes),
+          dataUrl: d.storage_key ? await getDocumentAccessUrl(String(d.storage_key)) : String(d.data_url || ''),
+          storageKey: String(d.storage_key || ''),
+          isPreviewOnly: Boolean(d.is_preview_only),
+          createdAt: d.created_at ? new Date(String(d.created_at)).toISOString() : undefined,
+        })));
+        return res.json({ documents });
       } catch (err) {
         return handleRouteError(res, err, 'GET /api/applications/:id/documents');
       }
@@ -2295,33 +2319,46 @@ async function createApp() {
     handleRouteError,
   });
 
-  // Frontend Serving: Vite middleware in dev, dist/ static files in production
-  const isProd = process.env.NODE_ENV === 'production';
-  const distPath = path.resolve(process.cwd(), 'dist');
+  // In Vercel, the frontend is served by Vercel's static output and this
+  // Express app handles API requests only. Locally, keep the existing Vite / dist
+  // frontend behavior so `npm run dev` and `npm start` continue to work.
+  if (serveFrontend) {
+    const isProd = process.env.NODE_ENV === 'production';
+    const distPath = path.resolve(process.cwd(), 'dist');
 
-  if (!isProd || !fs.existsSync(distPath)) {
-    const { createServer: createViteServer } = await import('vite');
-    const vite = await createViteServer({
-      server: { middlewareMode: true },
-      appType: 'spa',
-    });
-    app.use(vite.middlewares);
-  } else {
-    app.use(express.static(distPath));
-    app.get('*', (_req, res) => {
-      res.sendFile(path.join(distPath, 'index.html'));
+    if (!isProd || !fs.existsSync(distPath)) {
+      const { createServer: createViteServer } = await import('vite');
+      const vite = await createViteServer({
+        server: { middlewareMode: true },
+        appType: 'spa',
+      });
+      app.use(vite.middlewares);
+    } else {
+      app.use(express.static(distPath));
+      app.get('*', (_req, res) => {
+        res.sendFile(path.join(distPath, 'index.html'));
+      });
+    }
+  }
+
+  if (isDatabaseConfigured()) {
+    void ensureSchema().catch((err) => {
+      console.warn('[DB] Startup warm-up failed (will retry on first request):', err instanceof Error ? err.message : err);
     });
   }
 
-  const PORT = Number(process.env.PORT) || 3000;
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`Server listening on http://0.0.0.0:${PORT}`);
-    if (isDatabaseConfigured()) {
-      void ensureSchema().catch((err) => {
-        console.warn('[DB] Startup warm-up failed (will retry on first request):', err instanceof Error ? err.message : err);
-      });
-    }
-  });
+  return app;
 }
 
-void createApp();
+// Reuse one initialized Express app per serverless instance. Vercel sets VERCEL=1;
+// local development keeps the traditional listening HTTP server.
+export const appPromise = createApp({ serveFrontend: process.env.VERCEL !== '1' });
+
+if (process.env.VERCEL !== '1') {
+  void appPromise.then((app) => {
+    const PORT = Number(process.env.PORT) || 3000;
+    app.listen(PORT, '0.0.0.0', () => {
+      console.log(`Server listening on http://0.0.0.0:${PORT}`);
+    });
+  });
+}
